@@ -9,7 +9,8 @@ const hash = s => crypto.createHash('sha256').update(s).digest();
 const sign = expires => crypto.createHmac('sha256', hash('ubl-demo-session|' + PASSWORD)).update(String(expires)).digest('hex');
 const same = (a, b) => crypto.timingSafeEqual(hash(a), hash(b));
 
-// Ayesha inside the UBL chat widget: the widget loads /embed.html?k=EMBED_KEY in an iframe
+// Ayesha inside the UBL chat widget: the widget loads /embed.html?k=EMBED_KEY (or its side
+// panel, /panel.html?k=EMBED_KEY) in an iframe
 // on another site, where the password cookie is never sent. The key gives that iframe its own
 // cookie (Partitioned: it lives only inside that site's frame) for Ayesha's page and APIs,
 // never for the staff complaints list.
@@ -71,7 +72,7 @@ function gate(req, res, url) {
     });
     return true;
   }
-  if (EMBED_KEY && url.pathname === '/embed.html' && same(url.searchParams.get('k') || '', EMBED_KEY)) {
+  if (EMBED_KEY && (url.pathname === '/embed.html' || url.pathname === '/panel.html') && same(url.searchParams.get('k') || '', EMBED_KEY)) {
     const expires = Date.now() + EMBED_HOURS * 36e5;
     res.setHeader('set-cookie', `demo_embed=${expires}.${signEmbed(expires)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${EMBED_HOURS * 3600}`);
     return false;

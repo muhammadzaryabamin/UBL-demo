@@ -12,7 +12,7 @@
                          LEMONSLICE_API_KEY and LIVEKIT_URL/_API_KEY/_API_SECRET)
    POST /api/understand  what did the customer mean? (fast text model,
                          structured JSON answer)
-   POST /api/knowledge   passages from the demo website's content (kb/site.json)
+   POST /api/knowledge   passages from the UBL bot's documents (Qdrant) + the demo website's content (kb/site.json)
    POST /api/speak       Ayesha's voice: streams 24 kHz 16-bit PCM for a text,
                          always the same voice. Every piece of audio is checked
                          by the voice guard (voice-guard/) before it is sent.
@@ -61,12 +61,76 @@ const LIVEKIT_URL = process.env.LIVEKIT_URL || '';
 const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY || '';
 const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET || '';
 
-// ---- Knowledge base: the demo website's own content (kb/site.json, made by
-// kb/build.js; run it again when the website changes). It is small, so every
-// passage goes to her, the best matches for the question first.
+// ---- Knowledge base, two sources searched together:
+// 1. The UBL bot's own documents (Odin bot builder -> Qdrant). The question is
+//    embedded with the same Azure OpenAI model the documents were embedded with,
+//    every topic collection is searched and the best 5 passages come first.
+// 2. The demo website's own content (kb/site.json, made by kb/build.js; run it
+//    again when the website changes). It is small, so every passage follows,
+//    the best matches for the question first.
+// If Qdrant or the embedding service fails, she still answers from the site.
+const KB = {
+  qdrant: (process.env.KB_QDRANT_URL || '').replace(/\/$/, ''),
+  qdrantKey: process.env.KB_QDRANT_API_KEY || '',
+  prefix: process.env.KB_COLLECTION_PREFIX || '',
+  embedUrl: process.env.KB_EMBED_ENDPOINT
+    ? `${process.env.KB_EMBED_ENDPOINT.replace(/\/$/, '')}/openai/deployments/${process.env.KB_EMBED_DEPLOYMENT || 'text-embedding-3-large'}/embeddings?api-version=${process.env.KB_EMBED_API_VERSION || '2024-02-01'}`
+    : '',
+  embedKey: process.env.KB_EMBED_KEY || '',
+  collections: null, listedAt: 0
+};
+const kbOn = () => !!(KB.qdrant && KB.prefix && KB.embedUrl && KB.embedKey);
+const qdrant = (p, body) => fetch(KB.qdrant + p, {
+  method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(5000),
+  headers: { 'api-key': KB.qdrantKey, 'content-type': 'application/json' },
+  ...(body ? { body: JSON.stringify(body) } : {})
+}).then(async r => { const j = await r.json(); if (!r.ok) throw new Error('Qdrant ' + r.status + ': ' + JSON.stringify(j).slice(0, 150)); return j.result; });
+
+async function kbCollections() {                 // topic collections that hold documents (re-listed every 10 min)
+  if (KB.collections && Date.now() - KB.listedAt < 600e3) return KB.collections;
+  const all = (await qdrant('/collections')).collections.map(c => c.name).filter(n => n.startsWith(KB.prefix));
+  const sizes = await Promise.all(all.map(n => qdrant('/collections/' + encodeURIComponent(n)).then(i => i.points_count || 0, () => 0)));
+  KB.collections = all.filter((n, i) => sizes[i] > 0);
+  KB.listedAt = Date.now();
+  return KB.collections;
+}
+
+async function bankKnowledge(q, context) {
+  if (!kbOn() || !q.trim()) return [];
+  const t0 = Date.now();
+  const er = await fetch(KB.embedUrl, {
+    method: 'POST', signal: AbortSignal.timeout(8000),
+    headers: { 'api-key': KB.embedKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ input: (context ? `Previous answer: ${context}\n` : '') + `Question: ${q}` })
+  });
+  const ej = await er.json();
+  if (!er.ok) throw new Error('Embedding failed: ' + (ej.error?.message || er.status));
+  const vector = ej.data[0].embedding;
+  const cols = await kbCollections();
+  const hits = (await Promise.all(cols.map(c =>
+    qdrant(`/collections/${encodeURIComponent(c)}/points/search`, { vector, limit: 3, with_payload: true }).catch(() => [])
+  ))).flat().sort((a, b) => b.score - a.score);
+  const seen = new Set(), passages = [];
+  for (const h of hits) {
+    const p = h.payload || {};
+    let text = '';
+    try { text = JSON.parse(p._node_content || '{}').text || ''; } catch { /* no text */ }
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    passages.push({
+      score: +h.score.toFixed(3), topic: p.topic, product: [p.sub_topic, p.sub_sub_topic].filter(Boolean).join(' / '),
+      heading: [p.Heading_1, p.Heading_2].filter(Boolean).join(' / '), text: text.slice(0, 1800), source: 'bank'
+    });
+    if (passages.length === 5) break;
+  }
+  console.log(`[kb] qdrant: ${passages.length} passages in ${Date.now() - t0} ms, top ${passages[0]?.score ?? '-'} (${passages[0]?.topic ?? '-'})`);
+  return passages;
+}
+
 const KB_LOCAL = path.join(ROOT, 'kb', 'site.json');
 let localKb = null;
 function localKnowledge(question, context) {
+  if (!fs.existsSync(KB_LOCAL)) return [];
   if (!localKb || localKb.at < fs.statSync(KB_LOCAL).mtimeMs) {
     localKb = { at: fs.statSync(KB_LOCAL).mtimeMs, passages: JSON.parse(fs.readFileSync(KB_LOCAL, 'utf8')).passages };
   }
@@ -77,15 +141,20 @@ function localKnowledge(question, context) {
     let score = 0;
     for (const x of q) if (w.has(x)) score += 1;
     for (const x of c) if (w.has(x)) score += 0.2;
-    return { ...p, score: +score.toFixed(1) };
+    return { ...p, score: +score.toFixed(1), source: 'site' };
   }).sort((a, b) => b.score - a.score);
   console.log(`[kb] local: ${scored.length} passages, top ${scored[0]?.score ?? '-'} (${scored[0]?.heading ?? '-'})`);
-  return { passages: scored, local: true };
+  return scored;
 }
 
 async function knowledge({ question, context }) {
-  if (!fs.existsSync(KB_LOCAL)) return { passages: [], off: true };
-  return localKnowledge(String(question || '').slice(0, 500), String(context || '').slice(0, 300));
+  const q = String(question || '').slice(0, 500), ctx = String(context || '').slice(0, 300);
+  const [bank, site] = await Promise.all([
+    bankKnowledge(q, ctx).catch(e => { console.log('[kb] qdrant unavailable, site only:', e.message); return []; }),
+    Promise.resolve().then(() => localKnowledge(q, ctx)).catch(e => { console.log('[kb] site.json unreadable:', e.message); return []; })
+  ]);
+  if (!kbOn() && !site.length) return { passages: [], off: true };
+  return { passages: [...bank, ...site] };
 }
 
 const CACHE_DIR = path.join(ROOT, 'voice-cache');
@@ -218,10 +287,22 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
 });
 
 // ---- /api/understand: { system, prompt, schema } -> parsed JSON from the model
-async function understand({ system, prompt, schema }) {
+// With lookup: { question, context } the knowledge base is searched here and
+// its passages put in front of the prompt, in one request from the page (a
+// separate /api/knowledge call cost an extra round trip to the browser).
+async function understand({ system, prompt, schema, lookup }) {
   const t0 = Date.now();
+  let kbMs = '';
+  if (lookup) {
+    const { passages = [] } = await knowledge(lookup).catch(() => ({}));
+    kbMs = ` (kb ${Date.now() - t0} ms, ${passages.length} passages)`;
+    const block = passages.length
+      ? 'UBL KNOWLEDGE (from the bank\'s documents, best match first):\n' + passages.map((p, i) => `[${i + 1}] ${p.topic} / ${p.product} / ${p.heading}\n${p.text}`).join('\n\n')
+      : 'UBL KNOWLEDGE: (nothing found)';
+    prompt = block + '\n\n' + prompt;
+  }
   const out = await understandCall({ system, prompt, schema });
-  console.log(`[timing] understand ${Date.now() - t0} ms`);
+  console.log(`[timing] understand ${Date.now() - t0} ms${kbMs}`);
   return out;
 }
 async function understandCall({ system, prompt, schema }) {
@@ -506,4 +587,4 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'cache-control': 'no-store' });
     res.end(data);
   });
-}).listen(PORT, () => console.log(`UBL demo running at http://localhost:${PORT}  (understand: ${NLU_MODEL}, voice: ${VOICE} via ${TTS_MODELS.length} TTS models, transcribe: Gemini 3.5 Transcribe via ${STT_URL}, knowledge base: ${fs.existsSync(KB_LOCAL) ? 'kb/site.json' : 'missing, run node kb/build.js'})`));
+}).listen(PORT, () => console.log(`UBL demo running at http://localhost:${PORT}  (understand: ${NLU_MODEL}, voice: ${VOICE} via ${TTS_MODELS.length} TTS models, transcribe: Gemini 3.5 Transcribe via ${STT_URL}, knowledge base: Qdrant ${kbOn() ? 'on' : 'off'} + ${fs.existsSync(KB_LOCAL) ? 'kb/site.json' : 'kb/site.json missing, run node kb/build.js'})`));

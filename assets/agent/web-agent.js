@@ -322,6 +322,15 @@ async function next() {
   return now.id !== before ? { moved: true, screen: now } : { moved: false, errors: now.errors };
 }
 
+// On the final review page: press "Submit Application" (only after the customer ticked the terms).
+async function submit() {
+  const b = button(/^submit application/i);
+  if (!b) return { submitted: false };
+  await click(b);
+  await pause(300);
+  return { submitted: read().kind === 'submitted' };
+}
+
 async function back() {
   const b = button(/^back$/i);
   if (!b) return { moved: false };
@@ -366,5 +375,5 @@ async function fillBox(el, value) {
 export const Web = {
   attach, fillBox: hands(fillBox), pressBox: hands(click),
   read, pointAt, show, hide, isActing,
-  choose: hands(choose), type: hands(type), tick: hands(tick), next: hands(next), back: hands(back), edit: hands(edit)
+  choose: hands(choose), type: hands(type), tick: hands(tick), next: hands(next), back: hands(back), edit: hands(edit), submit: hands(submit)
 };

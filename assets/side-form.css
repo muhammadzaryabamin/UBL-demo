@@ -16,3 +16,7 @@ body.side-form { padding: 0 !important; min-height: 100vh; background: #f4f8fb; 
 .sf-card .ay-case-btns button { font-size: 14px; padding: 10px 22px; border-radius: 22px; }
 .sf-card .ay-case-ref { font-size: 16px; margin: 10px 0; }
 .sf-card .ay-case-urgent { font-size: 13px; }
+
+/* preview before submitting: please check your details */
+.ay-case-check { background: #fff6d6; border: 1px solid #f1d27a; color: #5c4a00; border-radius: 8px; padding: 8px 10px; font-size: 13px; margin: 10px 0 0; }
+.ay-case-preview { box-shadow: 0 0 0 2px #f1d27a; border-radius: 10px; }
