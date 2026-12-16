@@ -12,6 +12,7 @@
                          LEMONSLICE_API_KEY and LIVEKIT_URL/_API_KEY/_API_SECRET)
    POST /api/understand  what did the customer mean? (fast text model,
                          structured JSON answer)
+   POST /api/understand-stream  the same, with the JSON passed on as it is written
    POST /api/knowledge   passages from the demo website's content (kb/site.json)
    POST /api/speak       Ayesha's voice: streams 24 kHz 16-bit PCM for a text,
                          always the same voice. Every piece of audio is checked
@@ -45,6 +46,34 @@ const STT_URL = (process.env.STT_URL || 'http://127.0.0.1:8766').replace(/\/$/, 
 const NLU_MODEL = 'gemini-3.5-flash-lite';      // ~1 s per turn in tests
 const VOICE = 'Autonoe';                        // Ayesha's one and only voice (bright, female)
 const GEMINI = process.env.GEMINI_BASE || 'https://generativelanguage.googleapis.com/v1beta/models/';   // GEMINI_BASE: tests only
+
+// Calls to Google reuse open connections. Node's own fetch closes an idle
+// connection after 4 s, so every turn paid for a new secure connection
+// (~0.2-0.4 s) before understanding and again before her voice. This agent
+// keeps them open, and while the demo is in use a light request every 45 s
+// (reading the model's details: free) stops Google closing them.
+const https = require('node:https');
+const { Readable } = require('node:stream');
+const keepAlive = { 'https:': new https.Agent({ keepAlive: true, maxSockets: 16 }), 'http:': new http.Agent({ keepAlive: true }) };
+function gfetch(url, { method = 'POST', headers = {}, body = '' } = {}, retry = true) {
+  const u = new URL(url);
+  return new Promise((resolve, reject) => {
+    const req = (u.protocol === 'http:' ? http : https).request(u, {
+      method, agent: keepAlive[u.protocol], headers: { ...headers, ...(body ? { 'content-length': Buffer.byteLength(body) } : {}) }
+    }, res => resolve(new Response(Readable.toWeb(res), { status: res.statusCode })));
+    req.on('error', e => {                                  // Google closed a reused connection just then: once more on a new one
+      if (retry && req.reusedSocket && ['ECONNRESET', 'EPIPE'].includes(e.code)) return resolve(gfetch(url, { method, headers, body }, false));
+      reject(e);
+    });
+    req.end(body || undefined);
+  });
+}
+let lastUse = 0;
+const used = () => { lastUse = Date.now(); };
+setInterval(() => {                                           // keep two connections warm while someone is using the demo
+  if (Date.now() - lastUse > 10 * 60e3) return;
+  for (let i = 0; i < 2; i++) gfetch(GEMINI + NLU_MODEL, { method: 'GET', headers: { 'x-goog-api-key': API_KEY } }).then(r => r.arrayBuffer()).catch(() => { });
+}, 45e3).unref();
 
 // Text-to-speech is limited by Google to 10 requests per minute PER MODEL on
 // this key. Three TTS models (same voice) are used in order, each kept
@@ -224,19 +253,49 @@ async function understand({ system, prompt, schema }) {
   console.log(`[timing] understand ${Date.now() - t0} ms`);
   return out;
 }
-async function understandCall({ system, prompt, schema }) {
-  const r = await fetch(GEMINI + NLU_MODEL + ':generateContent', {
-    method: 'POST',
-    headers: { 'x-goog-api-key': API_KEY, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: system }] },
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0 }
-    })
+const understandBody = ({ system, prompt, schema }) => JSON.stringify({
+  systemInstruction: { parts: [{ text: system }] },
+  contents: [{ role: 'user', parts: [{ text: prompt }] }],
+  generationConfig: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0 }
+});
+async function understandCall(q) {
+  const r = await gfetch(GEMINI + NLU_MODEL + ':generateContent', {
+    headers: { 'x-goog-api-key': API_KEY, 'content-type': 'application/json' }, body: understandBody(q)
   });
   const j = await r.json();
   if (!r.ok) throw new Error(j.error?.message || `Model error ${r.status}`);
   return JSON.parse(j.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+}
+
+// ---- /api/understand-stream: the same, but the JSON text is passed on as the
+// model writes it, so the page can start saying the reply's first sentence
+// while the rest is still being written.
+async function understandStream(q, res) {
+  const t0 = Date.now();
+  const r = await gfetch(GEMINI + NLU_MODEL + ':streamGenerateContent?alt=sse', {
+    headers: { 'x-goog-api-key': API_KEY, 'content-type': 'application/json' }, body: understandBody(q)
+  });
+  if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error?.message || `Model error ${r.status}`); }
+  res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let sse = '', first = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    sse += dec.decode(value, { stream: true }).replaceAll('\r', '');
+    let i;
+    while ((i = sse.indexOf('\n\n')) >= 0) {
+      const line = sse.slice(0, i).split('\n').find(l => l.startsWith('data: '));
+      sse = sse.slice(i + 2);
+      if (!line) continue;
+      const text = (JSON.parse(line.slice(6)).candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+      if (!text) continue;
+      first ||= Date.now() - t0;
+      res.write(text);
+    }
+  }
+  res.end();
+  console.log(`[timing] understand (streamed) first text ${first} ms, all ${Date.now() - t0} ms`);
 }
 
 // ---- Complaints and callback requests (taken by Ayesha on the home page).
@@ -354,7 +413,7 @@ async function speak({ text, persist, background }, res) {
       continue;
     }
     usage[model].stamps.push(Date.now());
-    const r = await fetch(GEMINI + model + ':streamGenerateContent?alt=sse', {
+    const r = await gfetch(GEMINI + model + ':streamGenerateContent?alt=sse', {
       method: 'POST',
       headers: { 'x-goog-api-key': API_KEY, 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -467,7 +526,9 @@ http.createServer(async (req, res) => {
   if (gate(req, res, url)) return;                  // password page (when SITE_PASSWORD is set)
 
   if (req.method === 'POST' && url.pathname.startsWith('/api/')) {
+    used();
     try {
+      if (url.pathname === '/api/understand-stream') return await understandStream(await readJson(req), res);
       if (url.pathname === '/api/transcribe') return await transcribe(req, res, url.search);
       if (url.pathname === '/api/understand') return sendJson(res, 200, await understand(await readJson(req)));
       if (url.pathname === '/api/knowledge') return sendJson(res, 200, await knowledge(await readJson(req)));

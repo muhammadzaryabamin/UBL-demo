@@ -261,23 +261,28 @@ const AVATAR_VOICE = new URLSearchParams(location.search).get('voice') !== 'page
 const AVATAR_DIRECT = new URLSearchParams(location.search).get('voice') !== 'loop';
 const avatarVoice = () => AVATAR_VOICE && bey.active && bey.meter && !sync.localNow;
 let avatarVolume = 0, volumeTimer = 0;
-function setAvatarVolume(v) {                      // a short fade, like the gain ramps (no click)
+function setAvatarVolume(v, fadeMs = 90) {         // a short fade, like the gain ramps (no click)
   clearInterval(volumeTimer);
   const el = ui.faceAudio, from = avatarVolume, t0 = performance.now();
   avatarVolume = v;
   if (v > 0 && el.muted) { el.volume = 0; el.muted = false; }
   volumeTimer = setInterval(() => {
-    const k = Math.min(1, (performance.now() - t0) / 90);
+    const k = Math.min(1, (performance.now() - t0) / fadeMs);
     el.volume = Math.max(0, Math.min(1, from + (v - from) * k));
     if (k === 1) clearInterval(volumeTimer);
   }, 15);
 }
+// When the customer interrupts, the avatar is told to clear its buffer, but
+// what it has already made keeps arriving for up to a second or so. Her
+// voice is the avatar's sound, so it is muted at once (avatarHushed) and
+// stays muted until her next sentence starts (release()).
+let avatarHushed = false;
 function setVoiceLevels(ducked = false) {
   if (!audioCtx) return;
-  const t = audioCtx.currentTime, level = ducked ? 0.06 : 1;
+  const t = audioCtx.currentTime, level = ducked ? 0.06 : 1, fromAvatar = avatarVoice() && !avatarHushed;
   voiceBus?.gain.setTargetAtTime(avatarVoice() ? 0 : level, t, 0.03);
-  avatarBus?.gain.setTargetAtTime(avatarVoice() ? level : 0, t, 0.03);
-  if (AVATAR_DIRECT) setAvatarVolume(avatarVoice() && !muted ? level : 0);
+  avatarBus?.gain.setTargetAtTime(fromAvatar ? level : 0, t, avatarHushed ? 0.01 : 0.03);
+  if (AVATAR_DIRECT) setAvatarVolume(fromAvatar && !muted ? level : 0, avatarHushed ? 25 : 90);
 }
 function audio() {
   if (!audioCtx) {
@@ -503,12 +508,19 @@ const QUALITY = { LOW: 0, MEDIUM: 1, HIGH: 2 };
 // Playback buffer (s): low while frames arrive evenly, high once they don't.
 const PLAYOUT = { low: 0.1, high: 0.3 };
 function watchVideo(track, room, pub) {
-  let prev = null, buffer = PLAYOUT.low;
+  let prev = null, buffer = PLAYOUT.low, prevA = null;
   const timer = setInterval(async () => {
     if (bey.room !== room) return clearInterval(timer);
     try {
       const report = await track.getRTCStatsReport();
       const voice = await voicePath();
+      // Lips vs voice over the LAST 5 s (the figures above are averages since the
+      // start, which hide a drift that comes and goes). Her voice and video come as
+      // two tracks; the browser only holds them together if the avatar sends them
+      // as one stream. avOffsetMs > 0: the picture is behind the voice.
+      const aTrack = (bey.tracks || []).find(t => t.kind === 'audio' && t.mediaStreamTrack?.readyState === 'live');
+      let a = null;
+      (await aTrack?.getRTCStatsReport?.())?.forEach(x => { if (x.type === 'inbound-rtp' && x.kind === 'audio') a = x; });
       report?.forEach(s => {
         if (s.type !== 'inbound-rtp' || s.kind !== 'video') return;
         const dt = prev ? (s.timestamp - prev.timestamp) / 1000 : 0;
@@ -545,6 +557,21 @@ function watchVideo(track, room, pub) {
         }
         stats.playoutS = buffer;
         stats.voice = voice;
+        const bufNow = (x, p) => x && p && x.jitterBufferEmittedCount > p.jitterBufferEmittedCount
+          ? 1000 * (x.jitterBufferDelay - p.jitterBufferDelay) / (x.jitterBufferEmittedCount - p.jitterBufferEmittedCount) : null;
+        const vNow = bufNow(s, prev), aNow = bufNow(a, prevA);
+        stats.now = {
+          videoBufMs: vNow == null ? null : Math.round(vNow), voiceBufMs: aNow == null ? null : Math.round(aNow),
+          avOffsetMs: vNow != null && aNow != null ? Math.round(vNow - aNow) : null,
+          // the same, from the browser's own estimate of what is on screen / in the speakers now (sender's clock)
+          playoutGapMs: s.estimatedPlayoutTimestamp && a?.estimatedPlayoutTimestamp ? Math.round(a.estimatedPlayoutTimestamp - s.estimatedPlayoutTimestamp) : null,
+          freezeMs: prev ? Math.round(1000 * ((s.totalFreezesDuration || 0) - (prev.totalFreezesDuration || 0))) : null,
+          lost: prev ? (s.packetsLost || 0) - (prev.packetsLost || 0) : null,
+          nacks: prev ? (s.nackCount || 0) - (prev.nackCount || 0) : null,
+          rttMs: null
+        };
+        report.forEach(x => { if (x.type === 'candidate-pair' && x.nominated && x.currentRoundTripTime) stats.now.rttMs = Math.round(x.currentRoundTripTime * 1000); });
+        prevA = a;
         prev = s;
         window.ayeshaVideoStats = stats;
         console.info('[ayesha] avatar video', JSON.stringify(stats));
@@ -816,6 +843,7 @@ function skipLeadingSilence() {
 function release(delay, how, waited) {
   clearInterval(sync.timer);
   sync.last = { how, waitedMs: Math.round(waited) };
+  if (avatarHushed) { avatarHushed = false; setVoiceLevels(ducking); }   // her new sentence: the avatar is heard again
   // The avatar made no sound for this sentence: let the page's copy be heard instead of silence.
   if (how !== 'avatar sound' && bey.provider === 'lemonslice') { sync.localNow = true; setVoiceLevels(ducking); }
   if (bey.waveDue) wave();                            // with the first words of the greeting
@@ -845,7 +873,7 @@ function stopAudio() {
     voiceBus.gain.value = avatarVoice() ? 0 : 1;
     voiceBus.connect(outGain);
   }
-  if (bey.active) beyClear();                        // her lips stop too
+  if (bey.active) { beyClear(); avatarHushed = true; }   // her lips stop too; what the avatar already made is not heard
   duck(false);
   cancelSpeech();                                   // whoever waits on that sentence carries on now
   speechCancelled = new Promise(r => { cancelSpeech = r; });
@@ -917,8 +945,31 @@ function headStart(entry) {
   });
 }
 
+// The voice clips start with ~0.3 s of silence (median 0.28 s in the saved
+// ones). When she starts talking from quiet, it is cut to 20 ms, before her
+// voice or the avatar get it: the avatar would otherwise spend that long
+// "saying" silence before its lips moved. (Between sentences it is a natural pause, so kept.)
+function trimLead(pcm) {
+  const i = pcm.findIndex(x => Math.abs(x) > 500);
+  if (i < 0) return null;                             // all silence so far: drop it, look at the next chunk
+  const out = pcm.slice(Math.max(0, i - 480));        // a copy: the saved clip stays intact
+  for (let j = 0; j < 240 && j < out.length; j++) out[j] = Math.round(out[j] * j / 240);   // fade in: no click
+  return out;
+}
+
 async function speakText(text, gen) {
-  const out = pcm => { if (pcm && gen === speechGen) play(pcm); };   // silently drop if cancelled
+  let lead = !speaking(), skipped = 0;
+  const out = pcm => {                                 // silently drop if cancelled
+    if (!pcm || gen !== speechGen) return;
+    if (lead) {
+      const t = trimLead(pcm);
+      skipped += pcm.length - (t ? t.length : 0);
+      if (clip?.entry && clip.gen === gen) clip.base = skipped / 24000;   // a false stop carries on from the right place
+      if (!t) return;
+      pcm = t; lead = false;
+    }
+    play(pcm);
+  };
   for (let attempt = 0; attempt < 2; attempt++) {
     const entry = voiceFor(text);
     await headStart(entry);
@@ -969,14 +1020,69 @@ async function say(...parts) {
   const pieces = fixed || voice.has(text) ? [text] : speechPieces(text);
   pieces.forEach(p => voiceFor(p, false, fixed));
   const gen = speechGen;
-  try { for (const p of pieces) { if (gen !== speechGen) break; await speakText(p, gen); } } catch (e) {
-    console.warn('[ayesha] voice failed', e);
-    if (e.quota && !say.quotaNoted) {                 // say once why she has gone quiet
-      say.quotaNoted = true;
-      note("Ayesha's voice is unavailable for now: today's limit of the voice service has been used up. She'll carry on in text here.");
-    }
-  }
+  try { for (const p of pieces) { if (gen !== speechGen) break; await speakText(p, gen); } } catch (e) { voiceFailed(e); }
   if (gen === speechGen && bey.active) { beyFlush(); sentenceEnded(); }   // end of this sentence for the avatar
+}
+function voiceFailed(e) {
+  console.warn('[ayesha] voice failed', e);
+  if (e.quota && !say.quotaNoted) {                   // say once why she has gone quiet
+    say.quotaNoted = true;
+    note("Ayesha's voice is unavailable for now: today's limit of the voice service has been used up. She'll carry on in text here.");
+  }
+}
+
+// Say a reply that is still being written (see homeTurn): update(text, final)
+// gives all of it so far. Each sentence is voiced as soon as it is complete, so
+// she starts on the first while the model writes the rest. The voice guard
+// can't check a clip of fewer than 6 words, so a piece is only sent once it
+// has 6 words AND at least 7 more have been written after it (the last piece
+// will then have enough too); the end is split as say() does. finished():
+// resolves when she has said it all.
+function liveSay() {
+  const gen = speechGen, queue = [], words = s => (s.match(/\S+/g) || []).length;
+  let text = '', pos = 0, b = null, wake = null, closed = conv.hushed;
+  const push = p => { voiceFor(p); queue.push(p); wake?.(); };
+  const cut = final => {
+    if (final) { const rest = text.slice(pos).trim(); pos = text.length; if (rest) speechPieces(rest).forEach(push); return; }
+    for (;;) {
+      const rest = text.slice(pos), re = /[.?!](?=\s)/g;
+      let m, at = -1;
+      while ((m = re.exec(rest))) {
+        const k = m.index + 1;
+        if (words(rest.slice(0, k)) < 6) continue;
+        if (words(rest.slice(k)) >= 8) at = k;          // 7 whole words, plus one perhaps still being written
+        break;
+      }
+      if (at < 0) return;
+      push(rest.slice(0, at).trim());
+      pos += at;
+    }
+  };
+  const player = (async () => {
+    for (let i = 0; ;) {
+      if (gen !== speechGen) return;
+      if (i < queue.length) { try { await speakText(queue[i++], gen); } catch (e) { voiceFailed(e); } continue; }
+      if (closed) return;
+      await Promise.race([new Promise(r => { wake = r; }), speechCancelled]);
+      wake = null;
+    }
+  })();
+  return {
+    update(t, final) {
+      if (closed) return;
+      if (conv.hushed || gen !== speechGen) { closed = true; wake?.(); return; }   // interrupted: the customer has the floor
+      t = t.trim();
+      if (!b && t) { if (bey.ready && !bey.active) faceOn(); b = bubble('ay-agent', t); }
+      else if (b) { b.textContent = t; ui.chat.scrollTop = ui.chat.scrollHeight; }
+      text = t;
+      cut(final);
+      if (final) { closed = true; wake?.(); }
+    },
+    async finished() {
+      await player;
+      if (gen === speechGen && bey.active) { beyFlush(); sentenceEnded(); }
+    }
+  };
 }
 
 // Wait until she has finished talking (used before listening again).
@@ -1216,8 +1322,30 @@ Urdu words to recognise: haan/ji/jee/bilkul/theek/sahi = yes; nahi/nahin/galat =
 
 /* ============ Home page: before any form is open ============ */
 const ACCOUNT_IDS = ['asaan', 'freelancer', 'roshan', 'urooj', 'mukammal'];
+// A field of a JSON answer still being written: the whole string value once it
+// is complete (jsonField), or as much as has arrived (partialString).
+function jsonField(raw, key) {
+  const m = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(raw);
+  try { return m ? JSON.parse('"' + m[1] + '"') : null; } catch { return null; }
+}
+function partialString(raw, key) {
+  const m = new RegExp(`"${key}"\\s*:\\s*"`).exec(raw);
+  if (!m) return null;
+  let out = '';
+  for (let i = m.index + m[0].length; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === '"') return { text: out, done: true };
+    if (c !== '\\') { out += c; continue; }
+    if (i + 1 >= raw.length) break;                     // an escape cut in half: wait for the rest
+    const n = raw[i + 1];
+    if (n === 'u') { if (i + 5 >= raw.length) break; out += String.fromCharCode(parseInt(raw.slice(i + 2, i + 6), 16)); i += 5; }
+    else { out += { n: ' ', t: ' ', r: '', b: '', f: '' }[n] ?? n; i++; }
+  }
+  return { text: out, done: false };
+}
 const HOME_SCHEMA = {
   type: 'OBJECT',
+  propertyOrdering: ['language', 'intent', 'account', 'urgent', 'reply'],   // language first: her voice needs it; reply last: it streams
   properties: {
     intent: { type: 'STRING', enum: ['open_account', 'question', 'complaint', 'callback', 'apply_card', 'other'] },
     account: { type: 'STRING', enum: [...ACCOUNT_IDS, 'unknown'] },
@@ -1255,10 +1383,37 @@ async function homeTurn(text) {
     ? 'UBL KNOWLEDGE (from the bank\'s documents, best match first):\n' + passages.map((p, i) => `[${i + 1}] ${p.topic} / ${p.product} / ${p.heading}\n${p.text}`).join('\n\n')
     : 'UBL KNOWLEDGE: (nothing found)';
   const prompt = [knowledge, `AYESHA JUST SAID: "${conv.lastSaid}"`, `CUSTOMER SAID: "${text}"`].join('\n\n');
-  const r = await fetch('/api/understand', { method: 'POST', body: JSON.stringify({ system: HOME_SYSTEM, prompt, schema: HOME_SCHEMA }) });
-  const j = await r.json();
-  if (!r.ok) throw new Error(j.error || 'understand failed');
+  // The answer streams in (language, intent, ..., reply, in that order): an
+  // answer to a question is spoken sentence by sentence as it is written.
+  const t0 = performance.now();
+  const r = await fetch('/api/understand-stream', { method: 'POST', body: JSON.stringify({ system: HOME_SYSTEM, prompt, schema: HOME_SCHEMA }) });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'understand failed');
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let raw = '', intent = null, live = null;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (value) raw += dec.decode(value, { stream: true });
+    if (!intent) {
+      const lang = jsonField(raw, 'language');
+      intent = jsonField(raw, 'intent');
+      if (intent && (lang === 'en' || lang === 'ur')) conv.lang = lang;   // before her voice is asked for
+    }
+    if (intent === 'question' || intent === 'other') {
+      const reply = partialString(raw, 'reply');
+      if (reply && reply.text.trim()) {
+        if (!live) { live = liveSay(); console.debug(`[timing] reply starts ${Math.round(performance.now() - t0)} ms after asking`); }
+        live.update(reply.text, reply.done || done);
+      }
+    }
+    if (done) break;
+  }
+  const j = JSON.parse(raw || '{}');
   if (j.language === 'en' || j.language === 'ur') conv.lang = j.language;
+  if (live) {
+    live.update(j.reply || '', true);
+    conv.lastSaid = conv.lastQuestion = (j.reply || '').trim();
+    return live.finished();
+  }
   if (j.intent === 'open_account') {
     await applyFor(ACCOUNT_IDS.includes(j.account) ? j.account : 'asaan');
     return askChoice(T().openingForm);
@@ -2385,20 +2540,49 @@ function herOwnWords(text) {
 const PHRASE_FRAME = 640;                     // mic-worklet chunks: 40 ms at 16 kHz
 const stt = { live: false, pending: 0, gen: 0, commitTimer: 0, chain: Promise.resolve(), warned: false };
 
-// How long a pause ends a phrase. Numbers, dates and emails are often said in
-// groups with pauses, so wait longer there; names ("Zaryab … Amin") a little.
-function endSilence() {
+// What is being answered: the form field asked, or on the home page the
+// detail her complaint / callback / card questions ask for.
+function answerKind() {
+  if (!formOpen) return caseFlow.on && caseFlow.asked ? ({ mobile: 'tel', cnic4: 'cnic4', name: 'text', city: 'text', details: 'textarea' }[caseFlow.asked] || 'choice') : 'talk';
   const f = conv.mode === 'ask' ? nextField() : null;
-  if (f && ['cnic', 'tel', 'date', 'email', 'textarea'].includes(f.kind)) return 1.2;
-  if (f && f.kind === 'text') return 0.9;
+  return f ? f.kind : 'talk';
+}
+
+// How long a pause ends a phrase when we can't tell from the words. Numbers,
+// dates and emails are often said in groups with pauses, so wait longer
+// there; names ("Zaryab … Amin") a little.
+function endSilence(kind = answerKind()) {
+  if (['cnic', 'cnic4', 'tel', 'date', 'email', 'textarea'].includes(kind)) return 1.2;
+  if (kind === 'text') return 0.9;
   return 0.7;
 }
 
+// Hearing starts before the customer has surely finished: after SPEC_AFTER of
+// quiet, what they said so far is sent to the transcriber at once, while we
+// wait to see if they go on. If they speak again it is thrown away; if not,
+// its words are ready the moment their turn ends, instead of only then being
+// sent off (transcription takes ~1 s). The words also say whether they have
+// finished: a complete answer ends the turn after EARLY_END of quiet, but
+// one ending in "and…", "aur…", "ke…" or a comma, or a phone number still
+// short of its digits, waits the full endSilence() for them to go on.
+const SPEC_AFTER = 0.24, EARLY_END = { talk: 0.45, choice: 0.45, tel: 0.45, cnic: 0.45, cnic4: 0.45, text: 0.6 };
+const TRAILING = /(?:^|\s)(and|or|but|so|because|the|a|an|to|of|my|your|with|for|then|also|like|is|are|um+|uh+|er+|aur|ya|yaa|lekin|magar|balke|toh?|ke|ki|ka|ko|se|mein|main|par|pe|keh|kyunke|kyun|matlab|yani|phir|bhi|jo|jab|agar|mera|meri|mere|apna|apni|apne|aap|hamara)\s*[.…]*$/i;
+function looksComplete(text, kind) {
+  const t = text.trim();
+  if (!t || /(,|…|\.\.\.|-)$/.test(t) || TRAILING.test(t)) return false;
+  const digits = t.replace(/\D/g, '').length;
+  if (kind === 'tel') return digits >= 11;
+  if (kind === 'cnic') return digits >= 13;
+  if (kind === 'cnic4') return digits >= 4 || /\bskip\b/i.test(t);
+  return kind in EARLY_END;                           // dates, emails, long answers: always the full pause
+}
+
 // Speech starts when the mic is clearly louder than the background (tracked
-// while quiet) and ends after endSilence() of quiet, or at 25 s.
+// while quiet) and ends after a pause (above), or at 25 s.
 stt.splitter = (() => {
-  let noise = 0.003, pre = [], buf = [], talking = false, quiet = 0;
-  const reset = () => { pre = []; buf = []; talking = false; quiet = 0; };
+  let noise = 0.003, pre = [], buf = [], talking = false, quiet = 0, spec = null, kind = 'talk';
+  const drop = () => { spec?.abort.abort(); spec = null; };
+  const reset = () => { pre = []; buf = []; talking = false; quiet = 0; drop(); };
   return {
     get speaking() { return talking; },
     reset,
@@ -2410,19 +2594,42 @@ stt.splitter = (() => {
       if (!talking) {
         noise = 0.95 * noise + 0.05 * Math.min(rms, 0.05);
         pre.push(pcm); if (pre.length > 8) pre.shift();          // keep 0.3 s before speech began
-        if (loud) { talking = true; buf = [...pre]; quiet = 0; clearTimeout(stt.commitTimer); }
+        if (loud) { talking = true; buf = [...pre]; quiet = 0; kind = answerKind(); clearTimeout(stt.commitTimer); }
         return;
       }
       buf.push(pcm);
-      quiet = loud ? 0 : quiet + 1;
-      const secs = buf.length * PHRASE_FRAME / 16000, pause = quiet * PHRASE_FRAME / 16000;
-      if (pause < endSilence() && secs < 25) return;
-      const phrase = buf;
+      if (loud) { quiet = 0; if (spec) drop(); } else quiet++;          // they went on: that guess is no use
+      const secs = buf.length * PHRASE_FRAME / 16000, pause = quiet * PHRASE_FRAME / 16000, voiced = secs - pause;
+      if (!spec && pause >= SPEC_AFTER && voiced >= 0.3 && !speaking() && secs < 25) {
+        const abort = new AbortController();
+        spec = { abort, text: undefined, req: transcribeFetch(joinPcm(buf), sttVocab(), abort.signal) };
+        const s = spec;
+        s.req.then(t => { s.text = t; }, () => { s.text = null; });
+      }
+      // Enough quiet? The full pause always ends it; a shorter one once the words look complete.
+      const words = spec?.text;
+      const enough = pause >= endSilence(kind) || (words && pause >= EARLY_END[kind] && looksComplete(said.text() + ' ' + words, kind));
+      if (!enough && secs < 25) return;
+      const phrase = buf, ready = spec?.req;
+      spec = null;
       reset();
-      if (secs - pause >= 0.3) sendPhrase(phrase); else maybeCommit();   // a cough or click: ignore
+      if (voiced >= 0.3) sendPhrase(phrase, ready); else maybeCommit();   // a cough or click: ignore
     }
   };
 })();
+const joinPcm = chunks => {
+  const pcm = new Int16Array(chunks.reduce((n, c) => n + c.length, 0));
+  let o = 0;
+  for (const c of chunks) { pcm.set(c, o); o += c.length; }
+  return pcm;
+};
+// One phrase to the transcriber -> its words ('' if nothing was said).
+async function transcribeFetch(pcm, vocab, signal) {
+  const r = await fetch('/api/transcribe?vocab=' + encodeURIComponent(vocab), { method: 'POST', body: pcm.buffer, signal });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || 'transcribe ' + r.status);
+  return /[a-z0-9]/i.test(j.text || '') ? j.text : '';   // "!" or "..." alone is not something said
+}
 
 // Words the transcriber should spell our way: the options on screen (e.g. branch
 // names). Only these: Gemini writes "UBL" and "CNIC" right by itself, and a fixed
@@ -2433,22 +2640,20 @@ function sttVocab() {
   return [...new Set(opts)].slice(0, 24).join(', ');
 }
 
-// Transcribe one phrase; phrases are sent one at a time, in order.
-function sendPhrase(chunks) {
-  console.debug('[stt] phrase', { secs: +(chunks.length * 0.04).toFixed(2), barge: barge.state, herSpeaking: speaking(), echoWindow: performance.now() < barge.until });
-  const pcm = new Int16Array(chunks.reduce((n, c) => n + c.length, 0));
-  let o = 0;
-  for (const c of chunks) { pcm.set(c, o); o += c.length; }
-  const gen = stt.gen, vocab = sttVocab();
+// Transcribe one phrase; results are taken in order. ready: its transcription,
+// already started during the pause (see the splitter).
+function sendPhrase(chunks, ready) {
+  console.debug('[stt] phrase', { secs: +(chunks.length * 0.04).toFixed(2), early: !!ready, barge: barge.state, herSpeaking: speaking(), echoWindow: performance.now() < barge.until });
+  const gen = stt.gen, vocab = sttVocab(), t0 = performance.now();
+  const req = (ready || Promise.reject()).catch(() => transcribeFetch(joinPcm(chunks), vocab));   // the early one failed: send it now
+  req.catch(() => { });
   stt.pending++;
   said.onInterim('…');
   stt.chain = stt.chain.then(async () => {
     let text = '';
     try {
-      const r = await fetch('/api/transcribe?vocab=' + encodeURIComponent(vocab), { method: 'POST', body: pcm.buffer });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.error || 'transcribe ' + r.status);
-      text = /[a-z0-9]/i.test(j.text || '') ? j.text : '';   // "!" or "..." alone is not something said
+      text = await req;
+      console.debug(`[timing] words ${Math.round(performance.now() - t0)} ms after the pause ended${ready ? ' (sent early)' : ''}`);
     } catch (e) {
       console.warn('[ayesha] transcribe failed:', e.message);
       if (!stt.warned) { stt.warned = true; note("I couldn't hear that: speech recognition isn't responding. You can type your answer."); }
@@ -2465,7 +2670,7 @@ function sendPhrase(chunks) {
 function maybeCommit() {
   clearTimeout(stt.commitTimer);
   if (stt.pending || stt.splitter.speaking) return;
-  stt.commitTimer = setTimeout(commitUtterance, 150);
+  stt.commitTimer = setTimeout(commitUtterance, 60);
 }
 
 function commitUtterance() {

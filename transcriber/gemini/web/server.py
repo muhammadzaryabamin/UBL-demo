@@ -155,6 +155,9 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     server = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)   # this computer only
+    from stt.gemini import keep_warm
+    from stt.transcribe import MODEL
+    keep_warm(MODEL)                                             # open connections to Google before the first phrase
     print(f'Ready: http://localhost:{PORT}', flush=True)
     try:
         server.serve_forever()
