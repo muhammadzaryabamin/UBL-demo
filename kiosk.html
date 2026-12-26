@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="robots" content="noindex, nofollow">
+<title>UBL Digital Assistant</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700;800&family=Noto+Nastaliq+Urdu:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/styles.css">
+<link rel="stylesheet" href="assets/agent/agent.css">
+<link rel="stylesheet" href="assets/kiosk/kiosk.css">
+<script type="importmap">
+{ "imports": {
+  "livekit-client": "./vendor/livekit/livekit-client.mjs"
+} }
+</script>
+</head>
+<!-- Ayesha on a branch notice-board screen (portrait, Android kiosk browser).
+     Waiting: an attract screen. Tap: she greets in Urdu or English; what the customer
+     asks about (cards, cheque book) shows below her with its benefits and charges;
+     forms open in the same space. Nobody there for a while: back to the attract screen. -->
+<body class="ay-embed ay-kiosk">
+<header class="k-head">
+  <span class="k-logo"><span class="oval">UBL</span><span class="tag">where <b>you</b> come first</span></span>
+  <span class="k-title"><b>Digital Assistant</b><small class="ur">ڈیجیٹل اسسٹنٹ</small></span>
+  <span class="k-clock" id="kClock"></span>
+</header>
+
+<main class="k-show" id="kShow" aria-live="polite"></main>
+<div class="k-side" id="kSide" hidden></div>
+
+<nav class="k-tiles" id="kTiles" aria-label="What I can help with"></nav>
+
+<section class="k-attract" id="kAttract">
+  <div class="k-attract-bg" aria-hidden="true"><i></i><i></i><i></i></div>
+  <div class="k-attract-ayesha">
+    <img src="assets/avatar/lemonslice.jpg" alt="Ayesha, UBL Digital Assistant">
+    <div class="k-bubble" id="kBubble"></div>
+  </div>
+  <h1>Ask me about cards, cheque books &amp; accounts</h1>
+  <p class="ur">کارڈز، چیک بک اور اکاؤنٹس کے بارے میں مجھ سے پوچھیں</p>
+  <div class="k-attract-cards" id="kAttractCards" aria-hidden="true"></div>
+  <div class="k-start">
+    <button type="button" data-lang="ur"><span class="ur">اردو میں بات کریں</span><small>Talk in Urdu</small></button>
+    <button type="button" data-lang="en"><span>Talk in English</span><small class="ur">انگریزی میں بات کریں</small></button>
+  </div>
+  <p class="k-hint">Tap to start · <span class="ur">شروع کرنے کے لیے چھوئیں</span></p>
+</section>
+
+<div class="k-still" id="kStill" hidden>
+  <div><b>Are you still there?</b><span class="ur">کیا آپ ابھی موجود ہیں؟</span>
+    <p>Ending in <span id="kStillN">10</span> s</p>
+    <button type="button" id="kStillYes">Yes, continue · <span class="ur">جاری رکھیں</span></button></div>
+</div>
+
+<script type="module" src="assets/agent/agent.js"></script>
+<script type="module" src="assets/kiosk/kiosk.js"></script>
+</body>
+</html>

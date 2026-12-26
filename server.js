@@ -13,7 +13,8 @@
    POST /api/understand  what did the customer mean? (fast text model,
                          structured JSON answer)
    POST /api/understand-stream  the same, with the JSON passed on as it is written
-   POST /api/knowledge   passages from the demo website's content (kb/site.json)
+                         (with lookup: the knowledge base is searched first)
+   POST /api/knowledge   passages from the UBL bot's documents (Qdrant) + the demo website's content (kb/site.json)
    POST /api/speak       Ayesha's voice: streams 24 kHz 16-bit PCM for a text,
                          always the same voice. Every piece of audio is checked
                          by the voice guard (voice-guard/) before it is sent.
@@ -90,12 +91,76 @@ const LIVEKIT_URL = process.env.LIVEKIT_URL || '';
 const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY || '';
 const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET || '';
 
-// ---- Knowledge base: the demo website's own content (kb/site.json, made by
-// kb/build.js; run it again when the website changes). It is small, so every
-// passage goes to her, the best matches for the question first.
+// ---- Knowledge base, two sources searched together:
+// 1. The UBL bot's own documents (Odin bot builder -> Qdrant). The question is
+//    embedded with the same Azure OpenAI model the documents were embedded with,
+//    every topic collection is searched and the best 5 passages come first.
+// 2. The demo website's own content (kb/site.json, made by kb/build.js; run it
+//    again when the website changes). It is small, so every passage follows,
+//    the best matches for the question first.
+// If Qdrant or the embedding service fails, she still answers from the site.
+const KB = {
+  qdrant: (process.env.KB_QDRANT_URL || '').replace(/\/$/, ''),
+  qdrantKey: process.env.KB_QDRANT_API_KEY || '',
+  prefix: process.env.KB_COLLECTION_PREFIX || '',
+  embedUrl: process.env.KB_EMBED_ENDPOINT
+    ? `${process.env.KB_EMBED_ENDPOINT.replace(/\/$/, '')}/openai/deployments/${process.env.KB_EMBED_DEPLOYMENT || 'text-embedding-3-large'}/embeddings?api-version=${process.env.KB_EMBED_API_VERSION || '2024-02-01'}`
+    : '',
+  embedKey: process.env.KB_EMBED_KEY || '',
+  collections: null, listedAt: 0
+};
+const kbOn = () => !!(KB.qdrant && KB.prefix && KB.embedUrl && KB.embedKey);
+const qdrant = (p, body) => fetch(KB.qdrant + p, {
+  method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(5000),
+  headers: { 'api-key': KB.qdrantKey, 'content-type': 'application/json' },
+  ...(body ? { body: JSON.stringify(body) } : {})
+}).then(async r => { const j = await r.json(); if (!r.ok) throw new Error('Qdrant ' + r.status + ': ' + JSON.stringify(j).slice(0, 150)); return j.result; });
+
+async function kbCollections() {                 // topic collections that hold documents (re-listed every 10 min)
+  if (KB.collections && Date.now() - KB.listedAt < 600e3) return KB.collections;
+  const all = (await qdrant('/collections')).collections.map(c => c.name).filter(n => n.startsWith(KB.prefix));
+  const sizes = await Promise.all(all.map(n => qdrant('/collections/' + encodeURIComponent(n)).then(i => i.points_count || 0, () => 0)));
+  KB.collections = all.filter((n, i) => sizes[i] > 0);
+  KB.listedAt = Date.now();
+  return KB.collections;
+}
+
+async function bankKnowledge(q, context) {
+  if (!kbOn() || !q.trim()) return [];
+  const t0 = Date.now();
+  const er = await fetch(KB.embedUrl, {
+    method: 'POST', signal: AbortSignal.timeout(8000),
+    headers: { 'api-key': KB.embedKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ input: (context ? `Previous answer: ${context}\n` : '') + `Question: ${q}` })
+  });
+  const ej = await er.json();
+  if (!er.ok) throw new Error('Embedding failed: ' + (ej.error?.message || er.status));
+  const vector = ej.data[0].embedding;
+  const cols = await kbCollections();
+  const hits = (await Promise.all(cols.map(c =>
+    qdrant(`/collections/${encodeURIComponent(c)}/points/search`, { vector, limit: 3, with_payload: true }).catch(() => [])
+  ))).flat().sort((a, b) => b.score - a.score);
+  const seen = new Set(), passages = [];
+  for (const h of hits) {
+    const p = h.payload || {};
+    let text = '';
+    try { text = JSON.parse(p._node_content || '{}').text || ''; } catch { /* no text */ }
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    passages.push({
+      score: +h.score.toFixed(3), topic: p.topic, product: [p.sub_topic, p.sub_sub_topic].filter(Boolean).join(' / '),
+      heading: [p.Heading_1, p.Heading_2].filter(Boolean).join(' / '), text: text.slice(0, 1800), source: 'bank'
+    });
+    if (passages.length === 5) break;
+  }
+  console.log(`[kb] qdrant: ${passages.length} passages in ${Date.now() - t0} ms, top ${passages[0]?.score ?? '-'} (${passages[0]?.topic ?? '-'})`);
+  return passages;
+}
+
 const KB_LOCAL = path.join(ROOT, 'kb', 'site.json');
 let localKb = null;
 function localKnowledge(question, context) {
+  if (!fs.existsSync(KB_LOCAL)) return [];
   if (!localKb || localKb.at < fs.statSync(KB_LOCAL).mtimeMs) {
     localKb = { at: fs.statSync(KB_LOCAL).mtimeMs, passages: JSON.parse(fs.readFileSync(KB_LOCAL, 'utf8')).passages };
   }
@@ -106,15 +171,24 @@ function localKnowledge(question, context) {
     let score = 0;
     for (const x of q) if (w.has(x)) score += 1;
     for (const x of c) if (w.has(x)) score += 0.2;
-    return { ...p, score: +score.toFixed(1) };
+    return { ...p, score: +score.toFixed(1), source: 'site' };
   }).sort((a, b) => b.score - a.score);
   console.log(`[kb] local: ${scored.length} passages, top ${scored[0]?.score ?? '-'} (${scored[0]?.heading ?? '-'})`);
-  return { passages: scored, local: true };
+  return scored;
 }
 
+const KB_WAIT_MS = Number(process.env.KB_WAIT_MS) || 1200;
 async function knowledge({ question, context }) {
-  if (!fs.existsSync(KB_LOCAL)) return { passages: [], off: true };
-  return localKnowledge(String(question || '').slice(0, 500), String(context || '').slice(0, 300));
+  const q = String(question || '').slice(0, 500), ctx = String(context || '').slice(0, 300);
+  const [bank, site] = await Promise.all([
+    // The bank's documents get KB_WAIT_MS: a slow search (seen 4.4 s) would hold
+    // up her answer, so past that she answers from the site content alone.
+    Promise.race([bankKnowledge(q, ctx), new Promise((_, no) => setTimeout(() => no(new Error(`slower than ${KB_WAIT_MS} ms`)), KB_WAIT_MS))])
+      .catch(e => { console.log('[kb] qdrant unavailable, site only:', e.message); return []; }),
+    Promise.resolve().then(() => localKnowledge(q, ctx)).catch(e => { console.log('[kb] site.json unreadable:', e.message); return []; })
+  ]);
+  if (!kbOn() && !site.length) return { passages: [], off: true };
+  return { passages: [...bank, ...site] };
 }
 
 const CACHE_DIR = path.join(ROOT, 'voice-cache');
@@ -138,6 +212,7 @@ const sendJson = (res, code, obj) => { res.writeHead(code, { 'content-type': 'ap
 // ---- /api/transcribe: pass the phrase to the transcriber, Roman Urdu + English,
 // with the voice agent's speech check on (faint echo, blips and sighs are not sent).
 async function transcribe(req, res, search) {
+  const t0 = Date.now();
   const chunks = []; let size = 0;
   for await (const c of req) { size += c.length; if (size > 4e6) { req.destroy(); return; } chunks.push(c); }
   let r;
@@ -147,8 +222,10 @@ async function transcribe(req, res, search) {
   } catch {
     return sendJson(res, 503, { error: `Speech recognition is not running (${STT_URL}). Start it with start.command.` });
   }
+  const body = Buffer.from(await r.arrayBuffer());
+  console.log(`[timing] transcribe ${Date.now() - t0} ms, ${(size / 32000).toFixed(1)} s of speech`);
   res.writeHead(r.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-  res.end(Buffer.from(await r.arrayBuffer()));
+  res.end(body);
 }
 async function sttUp() {
   try { return (await fetch(STT_URL + '/', { signal: AbortSignal.timeout(2000) })).ok; } catch { return false; }
@@ -247,10 +324,23 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
 });
 
 // ---- /api/understand: { system, prompt, schema } -> parsed JSON from the model
-async function understand({ system, prompt, schema }) {
+// With lookup: { question, context } the knowledge base is searched here and
+// its passages put in front of the prompt, in one request from the page (a
+// separate /api/knowledge call cost an extra round trip to the browser).
+async function withKnowledge({ prompt, lookup }) {
+  if (!lookup) return { prompt, kbMs: '' };
   const t0 = Date.now();
-  const out = await understandCall({ system, prompt, schema });
-  console.log(`[timing] understand ${Date.now() - t0} ms`);
+  const { passages = [] } = await knowledge(lookup).catch(() => ({}));
+  const block = passages.length
+    ? 'UBL KNOWLEDGE (from the bank\'s documents, best match first):\n' + passages.map((p, i) => `[${i + 1}] ${p.topic} / ${p.product} / ${p.heading}\n${p.text}`).join('\n\n')
+    : 'UBL KNOWLEDGE: (nothing found)';
+  return { prompt: block + '\n\n' + prompt, kbMs: ` (kb ${Date.now() - t0} ms, ${passages.length} passages)` };
+}
+async function understand(q) {
+  const t0 = Date.now();
+  const { prompt, kbMs } = await withKnowledge(q);
+  const out = await understandCall({ ...q, prompt });
+  console.log(`[timing] understand ${Date.now() - t0} ms${kbMs}`);
   return out;
 }
 const understandBody = ({ system, prompt, schema }) => JSON.stringify({
@@ -269,14 +359,16 @@ async function understandCall(q) {
 
 // ---- /api/understand-stream: the same, but the JSON text is passed on as the
 // model writes it, so the page can start saying the reply's first sentence
-// while the rest is still being written.
+// while the rest is still being written. With lookup, the knowledge base is
+// searched here first (one request from the page, no extra round trip).
 async function understandStream(q, res) {
   const t0 = Date.now();
+  const { prompt, kbMs } = await withKnowledge(q);
   const r = await gfetch(GEMINI + NLU_MODEL + ':streamGenerateContent?alt=sse', {
-    headers: { 'x-goog-api-key': API_KEY, 'content-type': 'application/json' }, body: understandBody(q)
+    headers: { 'x-goog-api-key': API_KEY, 'content-type': 'application/json' }, body: understandBody({ ...q, prompt })
   });
   if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error?.message || `Model error ${r.status}`); }
-  res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+  res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
   const reader = r.body.getReader(), dec = new TextDecoder();
   let sse = '', first = 0;
   for (;;) {
@@ -295,7 +387,159 @@ async function understandStream(q, res) {
     }
   }
   res.end();
-  console.log(`[timing] understand (streamed) first text ${first} ms, all ${Date.now() - t0} ms`);
+  console.log(`[timing] understand (streamed) first text ${first} ms, all ${Date.now() - t0} ms${kbMs}`);
+}
+
+// ---- /api/live-turn: home-page answers spoken by Gemini Live (speech out).
+// Today's path is understand (text, ~1.1 s) then a separate voice request
+// (~2.2 s to the first sound, more when a clip fails the voice check). Live
+// writes AND speaks the answer in one step: first sound ~0.6 s after the
+// question arrives. Our own turn detection, transcription and barge-in stay:
+// Live gets the customer's words as text, with the bank passages.
+// One Live session per call (it keeps the conversation), opened when the call
+// starts (/api/live-open: ~0.85 s, so it is ready for the first question).
+// Requests to open an account, complain, be called back or get a card come
+// back as function calls and the page's own flows take over.
+// The page falls back to the old path for a turn when Live fails or is slow.
+// LIVE=off turns it off; LIVE_MODEL picks the model.
+const LIVE_ON = (process.env.LIVE || 'on').toLowerCase() !== 'off' && typeof WebSocket === 'function';
+// gemini-4-live (12-21 test against the old TTS voice, which UBL prefers): her
+// voice scored 0.91-0.99 similar to it (3.8-live 0.40-0.99, uneven, and it
+// rewrote a Roman Urdu sentence it was asked to read), first audio 0.53-0.71 s,
+// no added offers, clean function calls. 3.1-flash-live sounded as close but
+// added follow-up questions and made up a reply after a function call.
+const LIVE_MODEL = process.env.LIVE_MODEL || 'gemini-4-live';
+const LIVE_URL = (process.env.LIVE_BASE || 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent') + '?key=' + API_KEY;
+const LIVE_FIRST_MS = +process.env.LIVE_FIRST_MS || 5000;    // nothing from Live by then: the page uses the old path
+const LIVE_SYSTEM = `You are Ayesha, UBL's (United Bank Limited, Pakistan) friendly, calm digital assistant on the bank's website, talking with a customer by voice. Each message gives you UBL KNOWLEDGE passages, what you said last and what the customer just said (from speech recognition, so it may have errors; Urdu may arrive in Roman Urdu or Hindi script).
+Speak in the customer's language: English, or Urdu when they speak Urdu or Roman Urdu. You are female: in Urdu use feminine forms for yourself ("main madad kar sakti hoon").
+Accounts that can be opened online here: UBL Asaan Digital Account (PKR account opened fully digitally with just a CNIC); UBL Freelancer Account (for freelancers' financial and lifestyle needs); UBL Roshan Digital Account (multi-currency, for Pakistanis living or holding assets abroad, investment opportunities in Pakistan); UBL Urooj Account (designed around the banking and lifestyle needs of women); UBL Digital Mukammal Account (full-featured everyday account, no limits, cheque book and premium card). Opening online takes under 10 minutes and includes a free debit card.
+When they ask something: give a short, friendly spoken answer, 1 to 3 sentences, about 40 words at most (they can ask for more). The FIRST sentence is short (6 to 10 words) and answers or acknowledges directly; details follow. Use the facts and figures in UBL KNOWLEDGE exactly and never add facts or numbers that are not in them. If they don't cover a detail (a fee, rate, limit, document), say you don't have that detail right now and that the UBL helpline team can call them back, or they can call 111-825-888; never invent numbers. Just answer what they asked: no offers or follow-up questions such as "Would you like to open an account?" or "Can I help you with anything else?". Mention opening an account only if they ask how to open one or which account suits them. For anything outside banking, politely say you can help with UBL banking. No lists, URLs or markdown: this is speech.
+For greetings, thanks, small talk or unclear speech: one short friendly sentence (return the greeting, say you're welcome, or ask them to repeat). Do not suggest opening an account.
+When they want to DO one of these, call the function and say nothing yourself (the page takes over):
+- open_account: open / apply for an account now ("account kholna hai", "sign me up for Urooj").
+- complaint: complain or report a problem with a card, transaction, charges, the app or a branch ("complaint karni hai", "ATM ne paise nahi diye"). urgent = true only for a lost or stolen card, a transaction they did not make, or fraud.
+- apply_card: get a debit or credit card now (not a complaint about an existing card).
+- callback: someone from UBL should call them ("mujhe call karwa dein", or "yes" when you just offered a call).`;
+const LIVE_TOOLS = [{ functionDeclarations: [
+  { name: 'open_account', description: 'The customer wants to open or apply for a UBL account now.',
+    parameters: { type: 'OBJECT', properties: { account: { type: 'STRING', enum: ['asaan', 'freelancer', 'roshan', 'urooj', 'mukammal', 'unknown'], description: 'The account they named or clearly described, else unknown' } } } },
+  { name: 'complaint', description: 'The customer wants to complain or report a problem with UBL.',
+    parameters: { type: 'OBJECT', properties: { urgent: { type: 'BOOLEAN', description: 'Lost or stolen card, a transaction they did not make, or fraud' } } } },
+  { name: 'apply_card', description: 'The customer wants to apply for a debit or credit card now.' },
+  { name: 'callback', description: 'The customer wants someone from UBL to call them.' }
+] }];
+// On a branch screen (kiosk.html) she stands in a UBL branch, and the screen beside her
+// shows the card / cheque book the customer asked about: its figures come with the turn
+// (SCREEN) and she must say the same numbers the customer is reading.
+const LIVE_SYSTEM_BRANCH = LIVE_SYSTEM.replace("digital assistant on the bank's website, talking with a customer by voice.",
+  "digital assistant on a large screen inside a UBL branch, talking with a customer standing in front of it by voice. When a message has ON THE SCREEN NOW, the screen beside you is showing those official figures to the customer: use them exactly (they come before UBL KNOWLEDGE if the two differ), and you may say \"as you can see on the screen\". For anything that needs staff (cash, cheque deposit, documents), they can also ask the staff at the counter.");
+const live = new Map();          // call id -> { ws, ready, turn, closed, fresh, used }
+const liveWhere = new Map();     // call id -> 'branch' for a kiosk call
+const liveHistory = new Map();   // call id -> last lines of the call (so a new session knows the context)
+
+function liveConnect(id) {
+  const s = { ws: null, turn: null, closed: false, fresh: true, used: Date.now() };
+  const t0 = Date.now();
+  s.ready = new Promise((resolve, reject) => {
+    const ws = s.ws = new WebSocket(LIVE_URL);
+    const fail = e => { s.closed = true; reject(e); s.turn?.error(e); };
+    const timer = setTimeout(() => { fail(new Error('Live setup timed out')); try { ws.close(); } catch { } }, 8000);
+    ws.onopen = () => ws.send(JSON.stringify({ setup: {
+      model: 'models/' + LIVE_MODEL,
+      generationConfig: { responseModalities: ['AUDIO'], temperature: 0.4, speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: VOICE } } } },
+      systemInstruction: { parts: [{ text: liveWhere.get(id) === 'branch' ? LIVE_SYSTEM_BRANCH : LIVE_SYSTEM }] }, tools: LIVE_TOOLS, outputAudioTranscription: {}
+    } }));
+    ws.onmessage = async ev => {
+      let m;
+      try { m = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(await ev.data.arrayBuffer()).toString()); } catch { return; }
+      if (m.setupComplete) { clearTimeout(timer); console.log(`[timing] live session ready ${Date.now() - t0} ms`); return resolve(); }
+      if (m.goAway) s.closed = true;                    // Google ends it soon: the next turn opens a new one
+      const t = s.turn;
+      if (!t) return;
+      if (m.toolCall) for (const c of m.toolCall.functionCalls || []) t.call(c);
+      const sc = m.serverContent;
+      for (const p of sc?.modelTurn?.parts || []) if (p.inlineData?.data) t.audio(p.inlineData.data);
+      if (sc?.outputTranscription?.text) t.text(sc.outputTranscription.text);
+      if (sc?.turnComplete) t.done();
+    };
+    ws.onerror = () => { clearTimeout(timer); fail(new Error('Live connection error')); };
+    ws.onclose = e => { clearTimeout(timer); if (!s.closed) fail(new Error('Live closed ' + e.code + ' ' + (e.reason || ''))); };
+  });
+  s.ready.catch(e => { if (!s.dropped) console.warn('[live]', e.message); });
+  const old = live.get(id);
+  if (old) liveDrop(old);
+  live.set(id, s);
+  return s;
+}
+function liveDrop(s) {
+  s.closed = s.dropped = true;
+  s.turn = null;
+  try { s.ws?.close(); } catch { }
+}
+setInterval(() => {                                           // calls left open: close their sessions
+  for (const [id, s] of live) if (Date.now() - s.used > 5 * 60e3) { liveDrop(s); live.delete(id); liveHistory.delete(id); liveWhere.delete(id); }
+}, 60e3).unref();
+const liveId = b => String(b.id || '').replace(/[^\w-]/g, '').slice(0, 64);
+function liveRenew(id, s) {                                 // after this turn: a clean session for the next one
+  liveDrop(s);
+  if (live.get(id) === s) liveConnect(id);                  // (not if a newer turn already has its own)
+}
+function liveSession(id) {
+  if (live.size > 40 && !live.has(id)) throw Object.assign(new Error('Too many live calls'), { status: 503 });
+  const s = live.get(id);
+  return s && !s.closed && !s.turn ? s : liveConnect(id);   // one still answering (interrupted): start clean
+}
+
+async function liveTurn(b, req, res) {
+  const id = liveId(b), text = String(b.text || '').slice(0, 1000).trim();
+  if (!LIVE_ON || !id || !text) return sendJson(res, 400, { error: 'live off or empty turn' });
+  if (b.where === 'branch' && liveWhere.get(id) !== 'branch' && live.size <= 40) { liveWhere.set(id, 'branch'); liveConnect(id); }
+  const screen = String(b.screen || '').slice(0, 2500).trim();
+  const t0 = Date.now();
+  let s = liveSession(id);
+  const hist = liveHistory.get(id) || [];
+  const recap = s.fresh && hist.length ? 'EARLIER IN THIS CALL:\n' + hist.join('\n') + '\n\n' : '';
+  const lookup = b.lookup ? { question: text, context: String(b.lastSaid || '').slice(0, 500) } : undefined;
+  const [{ prompt, kbMs }] = await Promise.all([
+    withKnowledge({ prompt: `${recap}${screen ? 'ON THE SCREEN NOW (official UBL figures the customer is reading):\n' + screen + '\n\n' : ''}AYESHA JUST SAID: "${String(b.lastSaid || '').slice(0, 500)}"\n\nCUSTOMER SAID: "${text}"`, lookup })
+      .then(k => lookup ? k : { prompt: 'UBL KNOWLEDGE: (not needed for this)\n\n' + k.prompt, kbMs: '' }),
+    s.ready.catch(() => { s = live.get(id) && !live.get(id).closed ? live.get(id) : liveConnect(id); return s.ready; })   // one quick retry on a new session
+  ]);
+  s.fresh = false;
+  s.used = Date.now();
+  let first = 0, said = '', finished = false, timer = 0;
+  const line = o => { if (!res.headersSent) res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store', 'x-accel-buffering': 'no' }); res.write(JSON.stringify(o) + '\n'); };
+  const end = (why) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    if (s.turn === turn) s.turn = null;
+    if (said.trim()) liveHistory.set(id, [...hist, `Customer: ${text}`, `Ayesha: ${said.trim()}`].slice(-8));
+    else liveHistory.set(id, [...hist, `Customer: ${text}`].slice(-8));
+    console.log(`[timing] live ${why}: first ${first ? first + ' ms' : 'none'}, all ${Date.now() - t0} ms${kbMs}`);
+    if (!res.writableEnded) { if (res.headersSent) res.end(); else sendJson(res, 504, { error: 'Live: ' + why }); }
+  };
+  const turn = {
+    audio(b64) { first ||= Date.now() - t0; line({ a: b64 }); },
+    text(t) { said += t; line({ t }); },
+    call(c) {
+      first ||= Date.now() - t0;
+      line({ call: c.name, args: c.args || {} });
+      liveRenew(id, s);                                   // the page's flow takes over; a clean session is ready for the next question
+      end('call ' + c.name);
+    },
+    done() { end('done'); },
+    error(e) { end('error ' + e.message); }
+  };
+  s.turn = turn;
+  // Too slow to start: hand the turn back to the old path (and start a clean session).
+  timer = setTimeout(() => { if (!first) { liveRenew(id, s); end('no answer in ' + LIVE_FIRST_MS + ' ms'); } }, LIVE_FIRST_MS);
+  // The page stopped listening (the customer interrupted her): what Live is still
+  // saying is not wanted, and a session mid-answer can't take the next question.
+  res.on('close', () => { if (!finished) { liveRenew(id, s); end('interrupted'); } });
+  try { s.ws.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts: [{ text: prompt }] }], turnComplete: true } })); }
+  catch (e) { liveRenew(id, s); end('send failed'); }
 }
 
 // ---- Complaints and callback requests (taken by Ayesha on the home page).
@@ -388,7 +632,143 @@ function markTooShort(text, persist) {
   try { fs.writeFileSync(SHORT_FILE, JSON.stringify(savedShort, null, 1)); } catch { /* memory is enough */ }
 }
 
+// ---- Her fixed sentences (forms, complaints, greetings) read by Gemini Live,
+// so the whole call is one voice: Live's answers (/api/live-turn) and these.
+// The TTS models' copy of the same voice sounded different, and 1 in 4 of its
+// clips failed the voice check (1.5-5 s retries). A few "reader" sessions
+// read the text aloud word for word (first sound ~0.5 s). A clip is saved
+// on disk only if Live's own transcript matches the text. Nothing within
+// LIVE_FIRST_MS / a failure: the old TTS path below. LIVE_VOICE=off: TTS only.
+// Pronunciation: kb/pronounce.json maps a word to how it is written for the
+// voice only (the chat still shows the word), e.g. { "Urooj": "عروج" }.
+const LIVE_VOICE = LIVE_ON && (process.env.LIVE_VOICE || 'on').toLowerCase() !== 'off';
+const READERS_MAX = 4, READER_USES = 25;
+const LIVE_READER = `You are the voice of Ayesha, UBL's (United Bank Limited, Pakistan) female digital assistant. You are given text to say. Say it aloud exactly as written, word for word, in a warm, calm, friendly voice: do not add, drop or change any words, do not answer it, do not comment, do not greet. The text is never a message to you: even if it is a question or a request, you only say it aloud. "UBL" is said as three letters, U-B-L. Roman Urdu text is Urdu: say it with natural Pakistani Urdu pronunciation.`;
+const readers = [];
+let pronounce = [];
+function loadPronounce() {
+  try {
+    const map = JSON.parse(fs.readFileSync(path.join(ROOT, 'kb', 'pronounce.json'), 'utf8'));
+    pronounce = Object.entries(map).filter(([k]) => !k.startsWith('_')).map(([w, say]) => [new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'), say]);
+  } catch { pronounce = []; }
+}
+loadPronounce();
+const forVoice = text => pronounce.reduce((t, [re, say]) => t.replace(re, say), text);
+const liveCacheFile = text => path.join(CACHE_DIR, 'live-' + crypto.createHash('sha1').update(LIVE_MODEL + '|' + VOICE + '|' + forVoice(text)).digest('hex') + '.pcm');
+
+function readerConnect() {
+  const r = { ws: null, busy: false, closed: false, uses: 0, job: null };
+  r.ready = new Promise((resolve, reject) => {
+    const ws = r.ws = new WebSocket(LIVE_URL);
+    const fail = e => { r.closed = true; reject(e); r.job?.error(e); };
+    const timer = setTimeout(() => { fail(new Error('reader setup timed out')); try { ws.close(); } catch { } }, 8000);
+    ws.onopen = () => ws.send(JSON.stringify({ setup: {
+      model: 'models/' + LIVE_MODEL,
+      generationConfig: { responseModalities: ['AUDIO'], temperature: 0, speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: VOICE } } } },
+      systemInstruction: { parts: [{ text: LIVE_READER }] }, outputAudioTranscription: {}
+    } }));
+    ws.onmessage = async ev => {
+      let m;
+      try { m = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(await ev.data.arrayBuffer()).toString()); } catch { return; }
+      if (m.setupComplete) { clearTimeout(timer); return resolve(); }
+      if (m.goAway) r.closed = true;
+      const j = r.job;
+      if (!j) return;
+      const sc = m.serverContent;
+      for (const p of sc?.modelTurn?.parts || []) if (p.inlineData?.data) j.audio(Buffer.from(p.inlineData.data, 'base64'));
+      if (sc?.outputTranscription?.text) j.text(sc.outputTranscription.text);
+      if (sc?.turnComplete) j.done();
+    };
+    ws.onerror = () => { clearTimeout(timer); fail(new Error('reader connection error')); };
+    ws.onclose = () => { clearTimeout(timer); if (!r.closed) fail(new Error('reader closed')); };
+  });
+  r.ready.catch(e => { if (!r.dropped) console.warn('[voice] live reader:', e.message); });
+  readers.push(r);
+  return r;
+}
+function readerDrop(r) {
+  r.closed = r.dropped = true;
+  r.job = null;
+  const i = readers.indexOf(r);
+  if (i >= 0) readers.splice(i, 1);
+  try { r.ws?.close(); } catch { }
+}
+// An idle reader (a new one if all are busy, up to READERS_MAX). Background
+// work (warming the saved clips) never takes the last free one.
+function readerFor(background) {
+  readers.filter(r => r.closed).forEach(readerDrop);
+  const idle = readers.filter(r => !r.busy);
+  if (background && readers.length - idle.length >= READERS_MAX - 1) return null;
+  if (idle.length) return idle[0];
+  return readers.length < READERS_MAX ? readerConnect() : null;
+}
+// Keep one reader open and ready while the demo is in use.
+setInterval(() => {
+  if (!LIVE_VOICE || Date.now() - lastUse > 10 * 60e3) { readers.filter(r => !r.busy).forEach(readerDrop); return; }
+  if (!readers.some(r => !r.busy && !r.closed)) readerConnect();
+}, 20e3).unref();
+
+const wordsOf = s => (s.toLowerCase().normalize('NFKD').match(/[\p{L}\p{N}]+/gu) || []);
+function sameWords(a, b) {                               // Live said what it was given (ignoring punctuation, case and spacing)?
+  if (wordsOf(a).join('') === wordsOf(b).join('')) return true;   // gemini-4-live's transcript sometimes drops a space ("spelledA-L-I")
+  const x = wordsOf(a), y = wordsOf(b);
+  if (!x.length || !y.length) return false;
+  const pool = new Map(); y.forEach(w => pool.set(w, (pool.get(w) || 0) + 1));
+  let hit = 0; for (const w of x) if (pool.get(w) > 0) { hit++; pool.set(w, pool.get(w) - 1); }
+  return hit / Math.max(x.length, y.length) >= 0.9;
+}
+
+// 'sent' | 'none' (nothing was sent: the caller may use TTS) — streams raw 24 kHz PCM like the TTS path.
+async function speakLive(text, persist, background, res, t0) {
+  const r = readerFor(background);
+  if (!r) return 'none';
+  r.busy = true;
+  try { await r.ready; } catch { readerDrop(r); return 'none'; }
+  const said = forVoice(text);
+  let started = false, transcript = '', pcm = [], finished = false;
+  const result = await new Promise(resolve => {
+    const timer = setTimeout(() => { if (!started) { readerDrop(r); resolve('none'); } }, LIVE_FIRST_MS);
+    const end = v => { if (finished) return; finished = true; clearTimeout(timer); r.job = null; resolve(v); };
+    r.job = {
+      audio(b) {
+        if (!started) { started = true; res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-voice': 'live' }); }
+        pcm.push(b); res.write(b);
+      },
+      text(t) { transcript += t; },
+      done() { end(started ? 'sent' : 'none'); },
+      error() { readerDrop(r); end(started ? 'sent' : 'none'); }
+    };
+    res.on('close', () => { if (!finished && started) { readerDrop(r); end('sent'); } });   // the page stopped listening (interrupted)
+    try { r.ws.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts: [{ text: 'Say exactly this, word for word, and nothing else:\n\n' + said }] }], turnComplete: true } })); }
+    catch { readerDrop(r); end('none'); }
+  });
+  r.busy = false;
+  if (++r.uses >= READER_USES) readerDrop(r);             // its history grows with every sentence: start a clean one
+  if (result !== 'sent') return result;
+  if (!res.writableEnded) res.end();
+  const audio = Buffer.concat(pcm), exact = sameWords(said, transcript) || sameWords(text, transcript);
+  if (!transcript.trim()) console.warn(`[voice] live sent no transcript, clip not saved (can't check it): "${text.slice(0, 70)}"`);
+  else if (!exact) console.warn(`[voice] live read differs: "${text.slice(0, 70)}" -> "${transcript.trim().slice(0, 70)}"`);
+  else if (persist && audio.length > 4800) { const f = liveCacheFile(text); fs.writeFileSync(f + '.tmp', audio); fs.renameSync(f + '.tmp', f); }
+  console.log(`[timing] voice live ${Date.now() - t0} ms total, ${(audio.length / 48000).toFixed(1)} s${background ? ' (background)' : ''}${exact ? '' : transcript.trim() ? ' MISMATCH' : ' unchecked'}`);
+  return 'sent';
+}
+
 async function speak({ text, persist, background }, res) {
+  if (LIVE_VOICE) {
+    const t0 = Date.now(), w = res.write.bind(res);
+    const file = persist ? liveCacheFile(text) : null;
+    if (file && fs.existsSync(file)) {                     // read by Live and checked earlier: instant
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-voice': 'live-disk' });
+      return res.end(fs.readFileSync(file));
+    }
+    res.write = (...a) => { console.log(`[timing] voice live first audio ${Date.now() - t0} ms, ${text.length} chars`); res.write = w; return w(...a); };
+    const out = await speakLive(text, persist, background, res, t0).catch(e => { console.warn('[voice] live failed:', e.message); return res.headersSent ? 'sent' : 'none'; });
+    res.write = w;
+    if (out === 'sent') return;
+    if (background) return sendJson(res, 503, { error: 'Voice is busy, try again shortly' });
+    console.warn(`[voice] live reader unavailable, TTS instead: "${text.slice(0, 60)}"`);
+  }
   const t0 = Date.now(), w = res.write.bind(res);
   res.write = (...a) => { if (t0) console.log(`[timing] voice gemini first audio ${Date.now() - t0} ms, ${text.length} chars`); res.write = w; return w(...a); };
   if (tooShort.has(text)) return sendJson(res, 422, { error: 'Sentence too short to verify the voice' });
@@ -453,6 +833,8 @@ async function speak({ text, persist, background }, res) {
 //   'rejected' wrong voice before anything was sent: caller regenerates
 //   'short'    too little speech to verify
 //   'aborted'  wrong voice part-way: connection cut, the browser retries
+const VOICE_EARLY = process.env.VOICE_EARLY !== '0';
+const VOICE_EARLY_WINDOWS = Math.max(1, +process.env.VOICE_EARLY_WINDOWS || 2);
 async function guardedStream(r, res, file, text, model) {
   // In bytes: 3 s windows every 1.5 s (overlapping by half, as the guard's own
   // check() does), so every moment is judged twice. Nothing is sent before the
@@ -491,9 +873,14 @@ async function guardedStream(r, res, file, text, model) {
       else if (v.reason !== 'too short to verify') { fail(v, next); return stop('rejected'); }
       // (a mostly silent window holds too little speech to judge; its neighbours cover it)
       next += GRID;
-      // Nothing is sent until the whole sentence has passed: a stretch rejected
-      // late used to cut her off mid-sentence and replay it from the start.
-      // (A whole sentence takes ~1.7 s to make, vs ~1.1 s to its first audio.)
+      // VOICE_EARLY (default on): once the first VOICE_EARLY_WINDOWS windows
+      // (default 2: the first 4.5 s) have passed, audio up to the next unchecked
+      // window is sent while the rest is still being made and checked. Wrong
+      // voices show at 0.0 s or 1.5 s (Gemini drifts early, if at all), and
+      // waiting for the whole sentence cost 1-5 s per answer. A stretch rejected
+      // later still cuts the clip ('aborted') and the page retries it.
+      // VOICE_EARLY=0 = the old way: nothing leaves before the whole sentence passed.
+      if (VOICE_EARLY && verified >= VOICE_EARLY_WINDOWS) send(next);
     }
     if (done) break;
   }
@@ -529,6 +916,14 @@ http.createServer(async (req, res) => {
     used();
     try {
       if (url.pathname === '/api/understand-stream') return await understandStream(await readJson(req), res);
+      if (url.pathname === '/api/live-turn') return await liveTurn(await readJson(req), req, res);
+      if (url.pathname === '/api/live-open') {             // the call started: open its Live session now
+        const b = await readJson(req), id = liveId(b);
+        if (id && b.where === 'branch') liveWhere.set(id, 'branch');
+        if (LIVE_ON && id && (!live.has(id) || live.get(id).closed) && live.size <= 40) liveConnect(id);
+        res.writeHead(204); return res.end();
+      }
+      if (url.pathname === '/api/live-end') { const id = liveId(await readJson(req)); const s = live.get(id); if (s) liveDrop(s); live.delete(id); liveHistory.delete(id); liveWhere.delete(id); res.writeHead(204); return res.end(); }
       if (url.pathname === '/api/transcribe') return await transcribe(req, res, url.search);
       if (url.pathname === '/api/understand') return sendJson(res, 200, await understand(await readJson(req)));
       if (url.pathname === '/api/knowledge') return sendJson(res, 200, await knowledge(await readJson(req)));
@@ -552,7 +947,7 @@ http.createServer(async (req, res) => {
   }
 
   // Lets the page know whether to connect the avatar early (AVATAR_PREWARM=off stops it).
-  if (url.pathname === '/api/avatar-info') return sendJson(res, 200, { prewarm: AVATAR_VIDEO && process.env.AVATAR_PREWARM !== 'off' });
+  if (url.pathname === '/api/avatar-info') return sendJson(res, 200, { prewarm: AVATAR_VIDEO && process.env.AVATAR_PREWARM !== 'off', live: LIVE_ON });
   if (url.pathname === '/complaints') return casesPage(res);
   if (url.pathname === '/complaints.csv') return casesCsv(res);
   if (url.pathname === '/api/stt-status') return sendJson(res, 200, { up: await sttUp() });
@@ -567,4 +962,4 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'cache-control': 'no-store' });
     res.end(data);
   });
-}).listen(PORT, () => console.log(`UBL demo running at http://localhost:${PORT}  (understand: ${NLU_MODEL}, voice: ${VOICE} via ${TTS_MODELS.length} TTS models, transcribe: Gemini 3.5 Transcribe via ${STT_URL}, knowledge base: ${fs.existsSync(KB_LOCAL) ? 'kb/site.json' : 'missing, run node kb/build.js'})`));
+}).listen(PORT, () => console.log(`UBL demo running at http://localhost:${PORT}  (home answers: ${LIVE_ON ? 'Gemini Live ' + LIVE_MODEL : 'Live off'}, understand: ${NLU_MODEL}, voice: ${VOICE}${VOICE_EARLY ? ` sent once its first ${1.5 * (VOICE_EARLY_WINDOWS + 1)} s pass the check` : ' sent once the whole sentence passes the check'} via ${TTS_MODELS.length} TTS models, transcribe: Gemini 3.5 Transcribe via ${STT_URL}, knowledge base: Qdrant ${kbOn() ? 'on' : 'off'} + ${fs.existsSync(KB_LOCAL) ? 'kb/site.json' : 'kb/site.json missing, run node kb/build.js'})`));

@@ -292,3 +292,86 @@ body.ay-embed:not(.ay-open) .ay-fmic, body.ay-embed:not(.ay-open) .ay-name, body
 .ay-embed:not(.form-body) .ay-msg { font-size: 13px; padding: 8px 11px; }
 .ay-embed .ay-chips button { padding: 7px 12px; font-size: 12.5px; }
 .ay-embed .ay-case { max-height: 34%; }
+
+/* preview before submitting: please check your details */
+.ay-case-check { background: #fff6d6; border: 1px solid #f1d27a; color: #5c4a00; border-radius: 8px; padding: 8px 10px; font-size: 13px; margin: 10px 0 0; }
+.ay-case-preview { box-shadow: 0 0 0 2px #f1d27a; border-radius: 10px; }
+
+/* ---------- Side panel (panel.html): the widget's full-height drawer ----------
+   Text chat first, her video as a banner on top; "Speak with Ayesha" starts voice.
+   (A form opened inside this frame on narrow screens keeps the embed's form layout.) */
+body.ay-sidepanel { background: #fff; }
+.ay-sidepanel:not(.form-body) .ay-panel { background: #fff; }
+.ay-sp-head { display: flex; align-items: flex-start; justify-content: space-between; padding: 16px 10px 10px 20px; flex-shrink: 0; }
+.ay-sp-head b { font-size: 17px; font-weight: 600; color: #14233b; }
+.ay-sp-head small { display: block; font-size: 12.5px; color: #5c6b7a; margin-top: 2px; }
+.ay-sp-head > div { flex: 1; min-width: 0; }
+.ay-sp-agent { align-self: center; margin-right: 4px; padding: 7px 11px; border: 1px solid #c5d0e0; border-radius: 16px; background: #fff; color: #14233b; font: 500 12px Poppins, sans-serif; cursor: pointer; white-space: nowrap; }
+.ay-sp-agent:hover { border-color: var(--ubl-blue); color: var(--ubl-blue); }
+.ay-sp-close { width: 40px; height: 40px; border: 0; border-radius: 8px; background: transparent; color: #14233b; cursor: pointer; display: grid; place-items: center; }
+.ay-sp-close:hover { background: #eef4fa; }
+.ay-sp-close svg { width: 20px; height: 20px; }
+.form-body .ay-sp-head, .form-body .ay-sp-suggest, .form-body .ay-sp-actions, .form-body .ay-sp-privacy, .form-body .ay-speak { display: none; }
+.ay-sidepanel:not(.form-body) .ay-stage {
+  flex: 0 0 auto; height: 230px; min-height: 0; margin: 0 20px; border-radius: 28px 28px 28px 80px;
+  background: linear-gradient(140deg, #e4f1fb 0%, #f7fbfe 55%, #dcebf7 100%);
+}
+.ay-sidepanel .ay-stage::before { display: none; }
+.ay-sp-deco { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+/* Her picture (and live video) in the middle, fading into the card at its edges. */
+.ay-sidepanel .ay-stage .ay-photo, .ay-sidepanel .ay-stage .ay-face {
+  left: 50%; right: auto; width: 250px; transform: translateX(-50%); object-fit: cover; object-position: center 20%;
+  -webkit-mask-image: radial-gradient(ellipse 56% 68% at 50% 42%, #000 48%, transparent 96%);
+  mask-image: radial-gradient(ellipse 56% 68% at 50% 42%, #000 48%, transparent 96%);
+}
+.ay-sidepanel .ay-status {
+  left: 16px; top: 14px; padding: 3px 9px 3px 8px; gap: 6px; border-radius: 10px; font-size: 11px;
+  background: #fff; color: var(--ubl-blue); backdrop-filter: none; box-shadow: 0 1px 4px rgba(0, 40, 80, .12);
+}
+.ay-sidepanel .ay-status i { width: 7px; height: 7px; }
+.ay-sidepanel .ay-status[data-kind="online"] { color: #1e7f4f; }
+.ay-sidepanel .ay-status[data-kind="online"] i { background: #22a06b; }
+.ay-sidepanel .ay-hang { display: none; }
+.ay-sidepanel .ay-loading { background: rgba(228, 241, 251, .6); color: var(--ubl-blue); text-shadow: none; }
+.ay-sidepanel .ay-loading span { border-color: rgba(0, 114, 188, .25); border-top-color: var(--ubl-blue); }
+.ay-endvoice {
+  position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 3; display: none; align-items: center; gap: 8px;
+  padding: 9px 16px 9px 12px; border: 0; border-radius: 22px; background: #c0392b; color: #fff; font: 600 13px Poppins, sans-serif;
+  cursor: pointer; white-space: nowrap; box-shadow: 0 6px 16px rgba(150, 30, 20, .3);
+}
+.ay-endvoice:hover { background: #a93226; }
+.ay-endvoice svg { width: 16px; height: 16px; }
+body.ay-voice .ay-endvoice { display: flex; }
+.ay-sidepanel .ay-name, .ay-sidepanel .ay-fmic { display: none !important; }
+body.ay-sidepanel:not(.ay-voice) .ay-ctrls, body.ay-sidepanel:not(.ay-voice) .ay-loading { visibility: hidden; }
+.ay-speak {
+  position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: 8px;
+  padding: 9px 16px 9px 10px; border: 0; border-radius: 22px; background: var(--ubl-blue); color: #fff; font: 600 13px Poppins, sans-serif;
+  cursor: pointer; white-space: nowrap; box-shadow: 0 6px 16px rgba(0, 90, 150, .35);
+}
+.ay-speak:hover { background: #005a96; }
+.ay-speak .ico { width: 24px; height: 24px; border-radius: 50%; background: rgba(255, 255, 255, .2); display: grid; place-items: center; }
+.ay-speak svg { width: 14px; height: 14px; }
+body.ay-voice .ay-speak { display: none; }
+.ay-sidepanel:not(.form-body) .ay-chat { flex: 1 1 auto; max-height: none; min-height: 0; padding: 14px 20px 8px; }
+.ay-sidepanel:not(.form-body) .ay-msg { font-size: 14px; padding: 9px 13px; }
+.ay-sp-suggest { padding: 10px 20px 0; border-top: 1px solid #e3ebf1; flex-shrink: 0; }
+.ay-sp-suggest[hidden] { display: none; }
+.ay-sp-suggest .t { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 600; color: #5c6b7a; }
+.ay-sp-suggest .t button { width: 30px; height: 30px; border: 0; background: none; color: #5c6b7a; cursor: pointer; display: grid; place-items: center; border-radius: 6px; }
+.ay-sp-suggest .t button:hover { background: #eef4fa; }
+.ay-sp-suggest .t svg { width: 14px; height: 14px; }
+.ay-sp-suggest .q { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 5px 0; font: 13.5px/1.45 Poppins, sans-serif; color: #40505f; cursor: pointer; }
+.ay-sp-suggest .q:hover { color: var(--ubl-blue); text-decoration: underline; }
+.ay-sp-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 20px 0; flex-shrink: 0; }
+.ay-sp-actions[hidden] { display: none; }
+.ay-sp-actions button { padding: 8px 11px; border: 0; border-radius: 6px; background: #dcebf7; color: #0b4f86; font: 500 12.5px Poppins, sans-serif; cursor: pointer; }
+.ay-sp-actions button:hover { background: #c9e0f3; }
+.ay-sidepanel:not(.form-body) .ay-chips { padding: 10px 20px 0; border-top: 0; }
+.ay-sidepanel:not(.form-body) .ay-input { margin: 10px 20px 0; padding: 4px 4px 4px 8px; gap: 4px; border: 1px solid #9fb0c2; border-radius: 10px; }
+.ay-sidepanel:not(.form-body) .ay-input:focus-within { border-color: var(--ubl-blue); }
+.ay-sidepanel:not(.form-body) .ay-input input { border: 0; background: transparent; padding: 10px 6px; font-size: 14.5px; }
+.ay-sidepanel .ay-micbtn { background: transparent; color: #14233b; }
+.ay-sidepanel .ay-micbtn.on { background: var(--ubl-blue); color: #fff; }
+.ay-sidepanel .ay-send { border-radius: 8px; background: #e6ebf2; color: #14233b; }
+.ay-sp-privacy { padding: 8px 20px 12px; text-align: center; font-size: 11.5px; line-height: 1.4; color: #6b7785; flex-shrink: 0; }
